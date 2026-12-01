@@ -19,6 +19,7 @@ from shopbot.engine import STATUS_TITLES
 from shopbot.pricing import METHOD_TITLES, PRODUCT_TITLES
 from shopbot.rtba import TITLES
 from shopbot.suppliers import NAMES as SUPPLIER_NAMES, supply_token
+from shopbot.webapp import WebAppAPI, is_public
 
 COOKIE = "shop_token"
 LEVEL = {"viewer": 0, "operator": 1, "admin": 2}
@@ -43,8 +44,12 @@ SETTINGS = [  # (путь, подпись, тип)
     ("payments.gift.haircut_pct", "Оплата подарками: скидка оценки, %", "float"),
     ("payments.skins.trade_url", "Оплата скинами: ссылка на обмен магазина", "str"),
     ("payments.skins.haircut_pct", "Оплата скинами: скидка к Market.CSGO, %", "float"),
-    ("payments.card.enabled", "Карта (эквайринг) включена", "bool"),
+    ("payments.card.enabled", "Карта / СБП включена", "bool"),
+    ("payments.card.provider", "Карта / СБП: провайдер (yookassa | crystalpay | aaio)", "str"),
+    ("payments.crystalpay.sbp_method", "CrystalPAY: метод СБП (auto или ключ метода)", "str"),
+    ("payments.crystalpay.callback_url", "CrystalPAY: адрес уведомлений (…/api/pay/crystalpay, если панель в интернете)", "str"),
     ("miniapp.url", "Мини-приложение: постоянный адрес (https)", "str"),
+    ("miniapp.api_url", "Мини-приложение: постоянный адрес API (https, сервер)", "str"),
     ("buyback.fee_pct", "Выкуп: комиссия, %", "float"), ("buyback.stars.usd_per_star", "Выкуп звёзд: $ за 1 ⭐", "float"),
     ("buyback.gifts.gift_account", "Аккаунт приёма подарков (@)", "str"),
     ("buyback.daily_cap_usdt", "Выкуп: лимит в сутки, USDT", "float"),
@@ -59,6 +64,9 @@ SUPPLY_FIELD = "suppliers.token"
 SECRET_FIELDS = [("telegram.bot_token", "Токен бота магазина"), ("payments.card.yookassa.shop_id", "ЮKassa shopId"),
                  ("payments.card.yookassa.secret_key", "ЮKassa секретный ключ"),
                  ("payments.crypto.cryptopay.token", "Crypto Pay токен"),
+                 ("payments.crystalpay.login", "CrystalPAY: логин кассы"),
+                 ("payments.crystalpay.secret", "CrystalPAY: секретный ключ"),
+                 ("payments.crystalpay.salt", "CrystalPAY: Salt"),
                  # один ключ на всех поставщиков: сохраняется в suppliers.{stars,premium,gifts,steam_keys}.token
                  (SUPPLY_FIELD, "Общий секрет поставщиков (StarsBot, TG Gift, MannBot)")]
 
@@ -124,7 +132,7 @@ def make_app(app_state) -> web.Application:
 
     @web.middleware
     async def auth(request, handler):
-        if request.path in ("/login", "/api/ping", "/app", "/app/"):   # /app — публичная витрина мини-приложения
+        if request.path in ("/login", "/api/ping", "/app", "/app/", "/app/ton.js", "/api/pay/crystalpay") or is_public(request.path):   # /app — публичная витрина мини-приложения
             return await handler(request)
         role = role_for(request.cookies.get(COOKIE, "") or request.headers.get("X-Dashboard-Token", ""))
         if not role:
@@ -151,8 +159,10 @@ def make_app(app_state) -> web.Application:
                             content_type="text/html")
 
     async def miniapp(request):
-        return web.FileResponse(Path(__file__).parent / "miniapp" / "index.html",
-                                headers={"Cache-Control": "no-cache"})
+        if request.path == "/app":                  # относительные ton.js/иконка — от /app/
+            raise web.HTTPFound("/app/" + (f"?{request.query_string}" if request.query_string else ""))
+        name = "ton.js" if request.path.endswith("/ton.js") else "index.html"
+        return web.FileResponse(Path(__file__).parent / "miniapp" / name, headers={"Cache-Control": "no-cache"})
 
     async def ping(request):
         return web.json_response({"app": "shopbot", "ok": True, "pid": os.getpid(), "version": VERSION})
@@ -506,10 +516,35 @@ def make_app(app_state) -> web.Application:
         await st.shop.poll_payments()
         return web.Response(text="<h3>Демо-оплата прошла ✅</h3><p>Вернитесь в демо-чат.</p>", content_type="text/html")
 
+    async def crystalpay_callback(request):
+        """Уведомление CrystalPAY (только конечные статусы). 200 — принято или не наше; 403 — неверная подпись
+        (касса повторит до 10 раз, это безопасно). Статус берём из API, не из тела."""
+        try:
+            data = await request.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text="json expected")
+        if not await st.shop.on_gateway_callback("crystalpay", data):
+            st.db.audit("crystalpay", "callback_rejected", str(data.get("id") or "")[:64], request.remote or "")
+            raise web.HTTPForbidden(text="bad signature")
+        return web.json_response({"ok": True})
+
+    async def api_crystalpay(request):
+        need(request, "operator")
+        from shopbot.payments import PaymentError, crystalpay_from
+        cp = crystalpay_from(st.cfg, sbp=True)
+        if not cp.configured:
+            return web.json_response({"configured": False, "error": "логин и секретный ключ кассы не заданы"})
+        try:
+            return web.json_response({"configured": True, "salt": bool(cp.salt), **(await cp.summary())})
+        except PaymentError as e:
+            return web.json_response({"configured": True, "error": str(e)})
+
     app = web.Application(middlewares=[auth])
     app.add_routes([
         web.get("/login", login), web.post("/login", login), web.get("/api/ping", ping),
-        web.get("/app", miniapp), web.get("/app/", miniapp),
+        web.get("/app", miniapp), web.get("/app/", miniapp), web.get("/app/ton.js", miniapp),
         web.get("/api/status", status), web.get("/api/sources", api_sources), web.get("/api/reviews", api_reviews),
         web.get("/api/economy", api_economy), web.get("/", dashboard), web.get("/orders", orders),
         web.get("/orders/{oid}", order), web.post("/orders/{oid}", order_action), web.get("/customers", customers),
@@ -521,5 +556,7 @@ def make_app(app_state) -> web.Application:
         web.post("/channel", channel_action), web.get("/settings", settings), web.post("/settings", settings),
         web.post("/alerts/ack", alerts_ack), web.get("/demo", demo_page), web.get("/api/demo/chat", demo_chat),
         web.post("/api/demo/send", demo_send), web.get("/demo/pay/{pid}", demo_pay),
+        web.post("/api/pay/crystalpay", crystalpay_callback), web.get("/api/crystalpay", api_crystalpay),
     ])
+    app.add_routes(WebAppAPI(st).routes())          # мини-приложение: вход по подписи Telegram, не по токену панели
     return app

@@ -33,7 +33,10 @@ DEFAULTS: dict[str, Any] = {
     # Мини-приложение (окно магазина, как у BotFather), см. shopbot/miniapp.py:
     # url — постоянный https-адрес страницы (GitHub Pages); пусто → запуск с ПК через туннель Cloudflare
     # (нужен cloudflared.exe), адрес меняется при каждом запуске, кнопку «Магазин» бот обновляет сам.
-    "miniapp": {"url": "", "menu_text": "Магазин", "tunnel": "cloudflared", "port": 8807, "cloudflared": ""},
+    # api_url — постоянный https-адрес ShopBot (сервер с доменом), тогда туннель не нужен.
+    # Покупка целиком идёт в окне (shopbot/webapp.py); чат бота — уведомления и запасной путь.
+    "miniapp": {"url": "", "api_url": "", "menu_text": "Магазин", "tunnel": "cloudflared", "port": 8807,
+                "cloudflared": "", "rate_per_minute": 120},
     "channel": {
         "enabled": False,            # публикация в канал только после явного включения владельцем
         "chat_id": "",               # @channel или -100…; бот должен быть админом канала
@@ -97,10 +100,17 @@ DEFAULTS: dict[str, Any] = {
         # provider: yookassa (ИП/самозанятость) | crystalpay | aaio (P2P-шлюзы для физлиц: KYC по паспорту,
         # комиссия 5–12 % — fee_pct ставьте по тарифу из кабинета шлюза + ~1 % на вывод USDT; см. README).
         "card": {"enabled": False, "provider": "yookassa", "fee_pct": 3.5,
-                 "crystalpay": {"login": "", "secret": "", "redirect_url": ""},
+                 "crystalpay": {"login": "", "secret": "", "redirect_url": ""},   # старое место ключей кассы
                  "aaio": {"merchant_id": "", "secret1": "", "api_key": ""},
                  "yookassa": {"shop_id": "", "secret_key": "", "test": True, "return_url": "",
                               "send_receipt": False, "vat_code": 1, "tax_system_code": 0}},
+        # Касса CrystalPAY (provider: crystalpay у карты): СБП по счёту кассы. СБП касса получает только
+        # со статусом «Профессиональный»; пока его нет, RTBA держит «Картой / СБП» закрытым сам.
+        # sbp_method: auto — найти включённый метод СБП по method/list, или точный ключ метода из кассы.
+        # subtract_from: balance — комиссию кассы платим мы (она в payments.card.fee_pct), amount — покупатель.
+        # callback_url — только если панель доступна из интернета (…/api/pay/crystalpay); иначе опрос статуса.
+        "crystalpay": {"login": "", "secret": "", "salt": "", "sbp_method": "auto", "subtract_from": "balance",
+                       "redirect_url": "", "callback_url": ""},
         "crypto": {"enabled": True, "provider": "cryptopay", "fee_pct": 2, "min_fee_pct": 2,
                    "assets": ["USDT", "TON"],
                    "cryptopay": {"token": "", "testnet": True}},
@@ -214,7 +224,7 @@ DEFAULTS: dict[str, Any] = {
 
 SECRETS = [("telegram", "bot_token"), ("payments.card.yookassa", "secret_key"),
            ("payments.crypto.cryptopay", "token"),
-           ("payments.card.crystalpay", "secret"), ("payments.card.aaio", "secret1"), ("payments.card.aaio", "api_key"), ("suppliers.stars", "token"), ("suppliers.premium", "token"),
+           ("payments.card.crystalpay", "secret"), ("payments.crystalpay", "secret"), ("payments.crystalpay", "salt"), ("payments.card.aaio", "secret1"), ("payments.card.aaio", "api_key"), ("suppliers.stars", "token"), ("suppliers.premium", "token"),
            ("suppliers.gifts", "token"), ("suppliers.steam_keys", "token"),
            ("services", "secret_key"), ("services.panel", "password"),
            ("dashboard", "token"), ("dashboard", "operator_token"), ("dashboard", "viewer_token")]

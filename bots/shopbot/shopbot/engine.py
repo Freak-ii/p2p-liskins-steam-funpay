@@ -97,6 +97,11 @@ class Shop:
         if self.bot is not None:
             await self.bot.send(uid, text, buttons)
 
+    def app_button(self, oid: str) -> list | None:
+        """Кнопка «Открыть заказ» в уведомлении: заказ откроется в мини-приложении (если оно настроено)."""
+        url = self.bot.app_url(f"order-{oid}") if self.bot is not None and hasattr(self.bot, "app_url") else ""
+        return [("📦 Открыть заказ", {"web_app": {"url": url}})] if url else None
+
     # ------------------------------------------------------------------ каталог
     def gifts(self) -> list[dict]:
         return list(self.cfg.get("catalog.gifts.items") or [])
@@ -223,7 +228,8 @@ class Shop:
         prov = self.providers[method]
         try:
             pay = await prov.create(oid, q.total_rub, f"{q.title} · заказ {oid}", asset=q.asset,
-                                    pay_amount=q.pay_amount, ttl=int(ttl))
+                                    pay_amount=q.pay_amount, ttl=int(ttl),
+                                    payer={"telegram_id": uid, "telegram_username": user["username"] or ""})
         except PaymentError as e:
             self.db.update_order(oid, status="cancelled", fail_reason=str(e))
             await self.notify("WARNING", f"pay_{method}_error", f"#{oid}: не создан платёж ({e})")
@@ -307,7 +313,7 @@ class Shop:
             await self.on_asset_received(oid)
             return
         self.loop.record(o)
-        await self.tell(o["user_id"], f"✅ Оплата заказа <b>#{oid}</b> получена. Выдаю…")
+        await self.tell(o["user_id"], f"✅ Оплата заказа <b>#{oid}</b> получена. Выдаю…", self.app_button(oid))
         await self.deliver(oid)
 
     async def deliver(self, oid: str) -> None:
@@ -356,13 +362,13 @@ class Shop:
                 self.db.set_session(o["user_id"], "fix_recipient", {"order": oid})
                 await self.tell(o["user_id"], f"⚠️ По заказу <b>#{oid}</b> ключи не отправлены: "
                                 f"{TRADE_FIX[detail]}.\nПришлите ссылку на обмен Steam ещё раз — отправлю сразу, "
-                                f"деньги уже оплачены.")
+                                f"деньги уже оплачены.", self.app_button(oid))
             elif detail in ("not_found", "cannot_receive", "bad_format", "blacklisted") and o["product"] != "steam_keys":
                 self.db.update_order(oid, status="need_recipient", fail_reason=detail)
                 self.db.set_session(o["user_id"], "fix_recipient", {"order": oid})
                 await self.tell(o["user_id"], f"⚠️ По заказу <b>#{oid}</b> получатель <b>@{o['recipient']}</b> не "
                                 f"найден в Telegram или не может получить товар.\nПришлите правильный @username — "
-                                f"выдам сразу, деньги уже оплачены.")
+                                f"выдам сразу, деньги уже оплачены.", self.app_button(oid))
             else:
                 self.rtba.supplier_failed(o["supplier"], detail or "failed")
                 await self._fail(o, detail or "поставщик не смог выдать")
@@ -484,7 +490,7 @@ class Shop:
                                 "баланс.")
         if o["product"] == "service":
             await self._service_delivered(o)
-        await self.tell(o["user_id"], self.receipt(self.db.order(oid)))
+        await self.tell(o["user_id"], self.receipt(self.db.order(oid)), self.app_button(oid))
         await self.ask_review(self.db.order(oid))
 
     async def _service_delivered(self, o) -> None:
@@ -698,24 +704,46 @@ class Shop:
         now = time.time()
         for o in self.db.q("SELECT * FROM orders WHERE status IN ('awaiting_payment','awaiting_asset') "
                            "AND payment_id!=''"):
-            prov = self.providers.get(o["pay_method"] if o["kind"] == "buy" else "stars")
-            if prov is None:
-                continue
-            try:
-                st = await prov.check(o["payment_id"])
-            except PaymentError as e:
-                log.warning("проверка платежа %s: %s", o["id"], e)
-                continue
-            if st == PAID:
-                self.db.exec("UPDATE payments SET status='paid', updated_at=? WHERE id=?", (now, o["payment_id"]))
-                await self.on_paid(o["id"])
-            elif st == CANCELED or (o["expires_at"] and now > float(o["expires_at"])):
-                self.db.exec("UPDATE payments SET status='canceled', updated_at=? WHERE id=?", (now, o["payment_id"]))
-                self.db.update_order(o["id"], status="expired")
+            await self._check_payment(o, now)
+        # шлюз мог провести оплату на границе срока (processing → payed): истёкшие счета шлюза ещё час
+        # проверяем на поздний приход — иначе деньги на кассе, а заказ «истёк»
+        for o in self.db.q("SELECT o.* FROM orders o JOIN payments p ON p.id=o.payment_id WHERE o.status='expired' "
+                           "AND p.provider IN ('crystalpay','aaio') AND o.expires_at>?", (now - 3600,)):
+            await self._check_payment(o, now)
         # подарок без платежа (передача на аккаунт) тоже истекает
         for o in self.db.q("SELECT * FROM orders WHERE status='awaiting_asset' AND payment_id='' AND expires_at<?",
                            (now,)):
             self.db.update_order(o["id"], status="expired")
+
+    async def _check_payment(self, o, now: float) -> str:
+        prov = self.providers.get(o["pay_method"] if o["kind"] == "buy" else "stars")
+        if prov is None:
+            return ""
+        try:
+            st = await prov.check(o["payment_id"])
+        except PaymentError as e:
+            log.warning("проверка платежа %s: %s", o["id"], e)
+            return ""
+        if st == PAID:
+            self.db.exec("UPDATE payments SET status='paid', updated_at=? WHERE id=?", (now, o["payment_id"]))
+            await self.on_paid(o["id"])
+        elif o["status"] != "expired" and (st == CANCELED or (o["expires_at"] and now > float(o["expires_at"]))):
+            self.db.exec("UPDATE payments SET status='canceled', updated_at=? WHERE id=?", (now, o["payment_id"]))
+            self.db.update_order(o["id"], status="expired")
+        return st
+
+    async def on_gateway_callback(self, provider: str, data: dict) -> bool:
+        """Уведомление шлюза (CrystalPAY callback). Подпись проверяет провайдер; статус всё равно берём из API,
+        поэтому повтор и подделанное тело ничего не выдают. Повторы безопасны (on_paid идемпотентен по статусу)."""
+        prov = next((p for p in self.providers.values() if getattr(p, "name", "") == provider), None)
+        if prov is None or not hasattr(prov, "verify_callback") or not prov.verify_callback(data):
+            return False
+        o = self.db.one("SELECT * FROM orders WHERE payment_id=? AND status IN ('awaiting_payment','awaiting_asset',"
+                        "'expired')",
+                        (str(data.get("id")),))
+        if o is not None:
+            await self._check_payment(o, time.time())
+        return True
 
     async def poll_deliveries(self) -> None:
         await self.remind_expiring()
