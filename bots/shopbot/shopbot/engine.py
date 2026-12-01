@@ -97,6 +97,11 @@ class Shop:
         if self.bot is not None:
             await self.bot.send(uid, text, buttons)
 
+    def app_button(self, oid: str) -> list | None:
+        """Кнопка «Открыть заказ» в уведомлении: заказ откроется в мини-приложении (если оно настроено)."""
+        url = self.bot.app_url(f"order-{oid}") if self.bot is not None and hasattr(self.bot, "app_url") else ""
+        return [("📦 Открыть заказ", {"web_app": {"url": url}})] if url else None
+
     # ------------------------------------------------------------------ каталог
     def gifts(self) -> list[dict]:
         return list(self.cfg.get("catalog.gifts.items") or [])
@@ -308,7 +313,7 @@ class Shop:
             await self.on_asset_received(oid)
             return
         self.loop.record(o)
-        await self.tell(o["user_id"], f"✅ Оплата заказа <b>#{oid}</b> получена. Выдаю…")
+        await self.tell(o["user_id"], f"✅ Оплата заказа <b>#{oid}</b> получена. Выдаю…", self.app_button(oid))
         await self.deliver(oid)
 
     async def deliver(self, oid: str) -> None:
@@ -357,13 +362,13 @@ class Shop:
                 self.db.set_session(o["user_id"], "fix_recipient", {"order": oid})
                 await self.tell(o["user_id"], f"⚠️ По заказу <b>#{oid}</b> ключи не отправлены: "
                                 f"{TRADE_FIX[detail]}.\nПришлите ссылку на обмен Steam ещё раз — отправлю сразу, "
-                                f"деньги уже оплачены.")
+                                f"деньги уже оплачены.", self.app_button(oid))
             elif detail in ("not_found", "cannot_receive", "bad_format", "blacklisted") and o["product"] != "steam_keys":
                 self.db.update_order(oid, status="need_recipient", fail_reason=detail)
                 self.db.set_session(o["user_id"], "fix_recipient", {"order": oid})
                 await self.tell(o["user_id"], f"⚠️ По заказу <b>#{oid}</b> получатель <b>@{o['recipient']}</b> не "
                                 f"найден в Telegram или не может получить товар.\nПришлите правильный @username — "
-                                f"выдам сразу, деньги уже оплачены.")
+                                f"выдам сразу, деньги уже оплачены.", self.app_button(oid))
             else:
                 self.rtba.supplier_failed(o["supplier"], detail or "failed")
                 await self._fail(o, detail or "поставщик не смог выдать")
@@ -485,7 +490,7 @@ class Shop:
                                 "баланс.")
         if o["product"] == "service":
             await self._service_delivered(o)
-        await self.tell(o["user_id"], self.receipt(self.db.order(oid)))
+        await self.tell(o["user_id"], self.receipt(self.db.order(oid)), self.app_button(oid))
         await self.ask_review(self.db.order(oid))
 
     async def _service_delivered(self, o) -> None:

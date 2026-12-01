@@ -33,7 +33,10 @@ DEFAULTS: dict[str, Any] = {
     # Мини-приложение (окно магазина, как у BotFather), см. shopbot/miniapp.py:
     # url — постоянный https-адрес страницы (GitHub Pages); пусто → запуск с ПК через туннель Cloudflare
     # (нужен cloudflared.exe), адрес меняется при каждом запуске, кнопку «Магазин» бот обновляет сам.
-    "miniapp": {"url": "", "menu_text": "Магазин", "tunnel": "cloudflared", "port": 8807, "cloudflared": ""},
+    # api_url — постоянный https-адрес ShopBot (сервер с доменом), тогда туннель не нужен.
+    # Покупка целиком идёт в окне (shopbot/webapp.py); чат бота — уведомления и запасной путь.
+    "miniapp": {"url": "", "api_url": "", "menu_text": "Магазин", "tunnel": "cloudflared", "port": 8807,
+                "cloudflared": "", "rate_per_minute": 120},
     "channel": {
         "enabled": False,            # публикация в канал только после явного включения владельцем
         "chat_id": "",               # @channel или -100…; бот должен быть админом канала

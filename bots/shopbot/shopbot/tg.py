@@ -86,6 +86,24 @@ class ShopTelegram:
         await self.call("sendInvoice", chat_id=chat_id, title=title[:32], description=description[:255],
                         payload=oid, currency="XTR", prices=[{"label": title[:32], "amount": int(stars)}])
 
+    async def create_invoice_link(self, oid: str, title: str, description: str, stars: int) -> str:
+        """Ссылка на счёт в звёздах для мини-приложения (Telegram.WebApp.openInvoice) — оплата не выходя из окна."""
+        self.outbox.append({"chat": 0, "text": f"🔗 Счёт-ссылка: {stars} ⭐ — {title}", "buttons": None,
+                            "ts": time.time(), "invoice": oid})
+        res = await self.call("createInvoiceLink", title=title[:32], description=description[:255], payload=oid,
+                              currency="XTR", prices=[{"label": title[:32], "amount": int(stars)}])
+        return str(res or "")
+
+    def app_url(self, path: str = "") -> str:
+        """Адрес мини-приложения (https) для кнопки «Открыть магазин» в сообщениях; пусто — кнопки нет."""
+        ma = getattr(self.shop, "miniapp", None)
+        url = (ma.url if ma is not None and ma.url else str(self.cfg.get("miniapp.url") or "")).strip()
+        if not url.startswith("https://"):
+            return ""
+        if path:
+            url += ("&" if "?" in url else "?") + "go=" + path
+        return url
+
     async def close(self) -> None:
         if self._session and not self._session.closed:
             await self._session.close()
@@ -304,8 +322,11 @@ class ShopTelegram:
 
     async def menu(self, uid: int) -> None:
         hidden = self.shop.orbit.menu_hidden() if getattr(self.shop, "orbit", None) is not None else set()
-        await self.send(uid, T.welcome(self.cfg.get("general.shop_name"), hidden),
-                        T.menu_buttons(hidden, steam_topup=self.steam_topup_open()))
+        rows = T.menu_buttons(hidden, steam_topup=self.steam_topup_open())
+        app = self.app_url()
+        if app:                                   # главное — мини-приложение, кнопки чата остаются запасным путём
+            rows = [[("🛍 Открыть магазин", {"web_app": {"url": app}})]] + rows
+        await self.send(uid, T.welcome(self.cfg.get("general.shop_name"), hidden), rows)
 
     def steam_topup_open(self) -> bool:
         """Кнопка «💳 Пополнить Steam» на главном экране: услуга есть в каталоге и открыта RTBA."""

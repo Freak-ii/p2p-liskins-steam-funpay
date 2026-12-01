@@ -19,6 +19,7 @@ from shopbot.engine import STATUS_TITLES
 from shopbot.pricing import METHOD_TITLES, PRODUCT_TITLES
 from shopbot.rtba import TITLES
 from shopbot.suppliers import NAMES as SUPPLIER_NAMES, supply_token
+from shopbot.webapp import WebAppAPI, is_public
 
 COOKIE = "shop_token"
 LEVEL = {"viewer": 0, "operator": 1, "admin": 2}
@@ -48,6 +49,7 @@ SETTINGS = [  # (путь, подпись, тип)
     ("payments.crystalpay.sbp_method", "CrystalPAY: метод СБП (auto или ключ метода)", "str"),
     ("payments.crystalpay.callback_url", "CrystalPAY: адрес уведомлений (…/api/pay/crystalpay, если панель в интернете)", "str"),
     ("miniapp.url", "Мини-приложение: постоянный адрес (https)", "str"),
+    ("miniapp.api_url", "Мини-приложение: постоянный адрес API (https, сервер)", "str"),
     ("buyback.fee_pct", "Выкуп: комиссия, %", "float"), ("buyback.stars.usd_per_star", "Выкуп звёзд: $ за 1 ⭐", "float"),
     ("buyback.gifts.gift_account", "Аккаунт приёма подарков (@)", "str"),
     ("buyback.daily_cap_usdt", "Выкуп: лимит в сутки, USDT", "float"),
@@ -130,7 +132,7 @@ def make_app(app_state) -> web.Application:
 
     @web.middleware
     async def auth(request, handler):
-        if request.path in ("/login", "/api/ping", "/app", "/app/", "/api/pay/crystalpay"):   # /app — публичная витрина мини-приложения
+        if request.path in ("/login", "/api/ping", "/app", "/app/", "/app/ton.js", "/api/pay/crystalpay") or is_public(request.path):   # /app — публичная витрина мини-приложения
             return await handler(request)
         role = role_for(request.cookies.get(COOKIE, "") or request.headers.get("X-Dashboard-Token", ""))
         if not role:
@@ -157,8 +159,10 @@ def make_app(app_state) -> web.Application:
                             content_type="text/html")
 
     async def miniapp(request):
-        return web.FileResponse(Path(__file__).parent / "miniapp" / "index.html",
-                                headers={"Cache-Control": "no-cache"})
+        if request.path == "/app":                  # относительные ton.js/иконка — от /app/
+            raise web.HTTPFound("/app/" + (f"?{request.query_string}" if request.query_string else ""))
+        name = "ton.js" if request.path.endswith("/ton.js") else "index.html"
+        return web.FileResponse(Path(__file__).parent / "miniapp" / name, headers={"Cache-Control": "no-cache"})
 
     async def ping(request):
         return web.json_response({"app": "shopbot", "ok": True, "pid": os.getpid(), "version": VERSION})
@@ -540,7 +544,7 @@ def make_app(app_state) -> web.Application:
     app = web.Application(middlewares=[auth])
     app.add_routes([
         web.get("/login", login), web.post("/login", login), web.get("/api/ping", ping),
-        web.get("/app", miniapp), web.get("/app/", miniapp),
+        web.get("/app", miniapp), web.get("/app/", miniapp), web.get("/app/ton.js", miniapp),
         web.get("/api/status", status), web.get("/api/sources", api_sources), web.get("/api/reviews", api_reviews),
         web.get("/api/economy", api_economy), web.get("/", dashboard), web.get("/orders", orders),
         web.get("/orders/{oid}", order), web.post("/orders/{oid}", order_action), web.get("/customers", customers),
@@ -554,4 +558,5 @@ def make_app(app_state) -> web.Application:
         web.post("/api/demo/send", demo_send), web.get("/demo/pay/{pid}", demo_pay),
         web.post("/api/pay/crystalpay", crystalpay_callback), web.get("/api/crystalpay", api_crystalpay),
     ])
+    app.add_routes(WebAppAPI(st).routes())          # мини-приложение: вход по подписи Telegram, не по токену панели
     return app

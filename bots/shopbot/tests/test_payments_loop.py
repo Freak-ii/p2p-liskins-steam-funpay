@@ -133,7 +133,8 @@ def test_miniapp_page_public_and_menu_button(tmp_path):
         c = TestClient(TestServer(make_app(app)))
         await c.start_server()
         try:
-            r = await c.get("/app", allow_redirects=False)
+            assert (await c.get("/app", allow_redirects=False)).status == 302          # → /app/ (ton.js рядом)
+            r = await c.get("/app/", allow_redirects=False)
             assert r.status == 200 and "openTelegramLink" in await r.text()
             assert (await c.get("/loop", allow_redirects=False)).status == 302     # панель — только с токеном
         finally:
